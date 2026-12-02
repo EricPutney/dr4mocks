@@ -1,0 +1,8 @@
+duckdb
+requests
+pandas
+pyarrow
+fsspec
+aiohttp
+matplotlib
+polars
