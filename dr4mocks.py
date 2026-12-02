@@ -17,11 +17,11 @@ chosen chunk (rows are not sorted on the sky), so start with a few chunks and ad
 
 Other tools (polars, R, the duckdb command line) can read the same files from resolved URLs:
     python dr4mocks.py urls agama --view dr4 --chunks 5 [--sql]
-prints one resolved URL per line (or a SQL list literal with --sql).
+prints one resolved URL per line (or a SQL list literal with --sql). Resolved URLs last 15 minutes.
 
 Needs: requests, and duckdb for connect() (both preinstalled on Colab). Python >= 3.8.
 """
-import json, random
+import json, random, time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests  # duckdb is imported in connect(), so the URL helpers work without it
@@ -39,8 +39,8 @@ def load_manifest(url=MANIFEST):
 
 def _resolve(url):
     """Box static links answer HEAD with 404; the redirect target (public.boxcloud.com) supports HEAD and
-    byte ranges, which DuckDB needs. Resolved targets are signed and expire; call refresh() if queries start
-    failing with HTTP 403/404."""
+    byte ranges, which DuckDB needs. Resolved targets are signed and stop working 15 minutes after they are made
+    (measured 2026-12-01); Connection re-resolves them automatically."""
     r = requests.get(url, headers={"Range": "bytes=0-0"}, allow_redirects=True, timeout=60, stream=True)
     r.close()
     if r.status_code not in (200, 206):
@@ -60,11 +60,39 @@ def _pick(files, view, chunks, seed):
     return [f for f in sel if f["chunk"] in set(use)]
 
 
+class Connection:
+    """A DuckDB connection whose Box download links are re-resolved before they expire.
+
+    Box's resolved links last 15 minutes. sql(), execute() and query() refresh them first if they are older than
+    max_age seconds (default 8 minutes), so a query has at least 7 minutes to finish. Everything else is passed
+    through to the underlying duckdb connection (available as .duckdb). Run a relation's .df() right away rather
+    than holding the relation for later."""
+    def __init__(self, con, threads=32, max_age=480):
+        self.duckdb, self.threads, self.max_age, self.resolved_at = con, threads, max_age, time.time()
+
+    def _fresh(self):
+        if time.time() - self.resolved_at > self.max_age:
+            refresh(self)
+
+    def sql(self, *a, **k):
+        self._fresh(); return self.duckdb.sql(*a, **k)
+
+    def execute(self, *a, **k):
+        self._fresh(); return self.duckdb.execute(*a, **k)
+
+    def query(self, *a, **k):
+        self._fresh(); return self.duckdb.query(*a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self.duckdb, name)
+
+
 def connect(chunks=10, galaxies=None, views=("dr4", "nodust"), seed=0, manifest=MANIFEST, threads=32, con=None):
     """Open a DuckDB connection with one view per galaxy and catalog version.
 
     chunks: int (that many random chunks, the same chunk numbers for both versions of a galaxy),
             a list of chunk numbers, or "all".
+    Returns a Connection, which re-resolves the expiring Box links by itself.
     """
     import duckdb
     man = load_manifest(manifest)
@@ -90,7 +118,7 @@ def connect(chunks=10, galaxies=None, views=("dr4", "nodust"), seed=0, manifest=
     con.executemany("INSERT INTO _dr4mocks_files VALUES (?, ?, ?, ?, ?)", [r + (u,) for r, u in zip(rows, resolved)])
     con.executemany("INSERT INTO _dr4mocks_catalogs VALUES (?, ?, ?, ?, ?, ?)", cats)
     _make_views(con)
-    return con
+    return Connection(con, threads=threads)
 
 
 def _make_views(con):
@@ -104,16 +132,21 @@ def _make_views(con):
 
 
 def refresh(con, threads=32):
-    """Re-resolve the Box download URLs (they are signed and expire) and rebuild the views."""
+    """Re-resolve the Box download URLs (they expire after 15 minutes) and rebuild the views.
+    A Connection does this by itself; call it directly only on a plain duckdb connection."""
+    wrapper, con = (con, con.duckdb) if isinstance(con, Connection) else (None, con)
     rows = con.execute("SELECT url FROM _dr4mocks_files").fetchall()
     with ThreadPoolExecutor(threads) as ex:
         new = list(ex.map(_resolve, [u for (u,) in rows]))
     con.executemany("UPDATE _dr4mocks_files SET resolved = ? WHERE url = ?", [(n, u) for n, (u,) in zip(new, rows)])
     _make_views(con)
+    if wrapper is not None:
+        wrapper.resolved_at = time.time()
 
 
 def catalogs(con):
     """Chunks used per view, and `scale` = chunks_total / chunks_used to turn subsample counts into full-catalog counts."""
+    con = con.duckdb if isinstance(con, Connection) else con
     return con.sql("SELECT * FROM _dr4mocks_catalogs ORDER BY galaxy, sqlview").df()
 
 
@@ -130,7 +163,8 @@ def files(galaxy, view="dr4", manifest=MANIFEST):
 
 
 def resolve(files, threads=32):
-    """Resolved (HEAD- and range-capable) URLs for entries of files(); they are signed and expire after a while."""
+    """Resolved (HEAD- and range-capable) URLs for entries of files(). They stop working after 15 minutes:
+    resolve again for each new query or download."""
     with ThreadPoolExecutor(threads) as ex:
         return list(ex.map(_resolve, [f["url"] for f in files]))
 
